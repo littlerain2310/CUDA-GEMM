@@ -28,65 +28,114 @@
 #define BLOCK_COMPUTE 8
 
 __global__ void matrixMulKernel(const float* A, const float* B, float* C, int N) {
-    __shared__ float ds_A[TILE_WIDTH*BLOCK_COMPUTE][TILE_WIDTH];
-    __shared__ float ds_B[TILE_WIDTH][TILE_WIDTH*BLOCK_COMPUTE];
+    __shared__ float ds_A[TILE_WIDTH][TILE_WIDTH*BLOCK_COMPUTE +4];
+    __shared__ float ds_B[TILE_WIDTH][TILE_WIDTH*BLOCK_COMPUTE +4];  
 
     int tx = threadIdx.x; int ty = threadIdx.y;
     int row = blockIdx.y * TILE_WIDTH * BLOCK_COMPUTE + threadIdx.y;
     int col = blockIdx.x * TILE_WIDTH * BLOCK_COMPUTE + threadIdx.x;
 
-    float sum[BLOCK_COMPUTE][BLOCK_COMPUTE] = {0.0f};
+    int row_start = ty * 4; // ty = 0 -> 0..7, ty = 1 -> 8..15
+    int col_start = tx * 4;
 
-    for (int ph = 0; ph < (N + TILE_WIDTH - 1) / TILE_WIDTH; ph++) {
+    float prefech_a[BLOCK_COMPUTE];
+    float prefech_b[BLOCK_COMPUTE];
+
+    // Fetch the first phase
+    int num_phase = (N + TILE_WIDTH - 1) / TILE_WIDTH;
+    if (num_phase>0){
+        #pragma unroll
         for (int b =0; b < BLOCK_COMPUTE; b++){
-            int r_load = row + b * TILE_WIDTH;
-            int c_load = col + b * TILE_WIDTH;
+                int r_load = row + b * TILE_WIDTH;
+                int c_load = col + b * TILE_WIDTH;
+                if (r_load < N && ( tx) < N) {
+                    ds_A[tx][ty + b * TILE_WIDTH] = A[r_load * N + tx];
+                } else {
+                    ds_A[tx][ty + b * TILE_WIDTH] = 0.0f;
+                }
 
-            if (r_load < N && (ph * TILE_WIDTH + tx) < N) {
-                ds_A[ty + b * TILE_WIDTH][tx] = A[r_load * N + ph * TILE_WIDTH + tx];
-            } else {
-                ds_A[ty + b * TILE_WIDTH][tx] = 0.0f;
+                if (c_load < N && (ty) < N) {
+                    ds_B[ty][tx + b * TILE_WIDTH] = B[ty * N + c_load];
+                } else {
+                    ds_B[ty][tx + b * TILE_WIDTH] = 0.0f;
+                }
+
             }
+    }
+    __syncthreads();
 
-            if (c_load < N && (ph * TILE_WIDTH + ty) < N) {
-                ds_B[ty][tx + b * TILE_WIDTH] = B[(ph * TILE_WIDTH + ty) * N + c_load];
-            } else {
-                ds_B[ty][tx + b * TILE_WIDTH] = 0.0f;
-            }
 
+
+    float sum[BLOCK_COMPUTE][BLOCK_COMPUTE] = {0.0f};
+    for (int ph = 0; ph < num_phase; ph++) {
+        //Fetch next phase
+        if(ph+1 < num_phase){
+            int next_offset = (ph+1) * TILE_WIDTH;
+            #pragma unroll
+            for (int b =0; b < BLOCK_COMPUTE; b++){
+                    int r_load = row + b * TILE_WIDTH;
+                    int c_load = col + b * TILE_WIDTH;
+
+                    if (r_load < N && (next_offset + tx) < N) {
+                        prefech_a[b] = A[r_load * N + next_offset + tx];
+                    } else {
+                        prefech_a[b] = 0.0f;
+                    }
+
+                    if (c_load < N && (next_offset + ty) < N) {
+                        prefech_b[b] = B[(next_offset + ty) * N + c_load];
+                    } else {
+                        prefech_b[b] = 0.0f;
+                    }
+
+                }
         }
         
-
-        __syncthreads();
-        float reg_A[BLOCK_COMPUTE];
-        float reg_B[BLOCK_COMPUTE];
+        __align__(16) float reg_A[BLOCK_COMPUTE];
+        __align__(16) float reg_B[BLOCK_COMPUTE];
+        #pragma unroll
         for (int k = 0; k < TILE_WIDTH; k++) {
-            for (int bi = 0; bi < BLOCK_COMPUTE; bi++) {
-                reg_A[bi] = ds_A[ty + bi * TILE_WIDTH][k];
-            }
-            for (int bj = 0; bj < BLOCK_COMPUTE; bj++) {
-                reg_B[bj] = ds_B[k][tx + TILE_WIDTH * bj];
-            }
+            *reinterpret_cast<float4*>(&reg_A[0]) = *reinterpret_cast<float4*>(&ds_A[k][row_start]);
+            *reinterpret_cast<float4*>(&reg_A[4]) = *reinterpret_cast<float4*>(&ds_A[k][row_start + 64]);
+
+            // 2. Đọc 8 phần tử LIỀN KỀ của B vào thanh ghi (Tự gộp thành 2 lệnh LDS.128)
+            *reinterpret_cast<float4*>(&reg_B[0]) = *reinterpret_cast<float4*>(&ds_B[k][col_start]);
+            *reinterpret_cast<float4*>(&reg_B[4]) = *reinterpret_cast<float4*>(&ds_B[k][col_start + 64]);
+            #pragma unroll
             for (int bi = 0; bi < BLOCK_COMPUTE;bi ++ ){
+                #pragma unroll
                 for (int bj = 0; bj < BLOCK_COMPUTE;bj ++ ){
-                    sum[bi][bj] += reg_A[bi] * reg_B[bj];
+                    sum[bi][bj] = fmaf(reg_A[bi], reg_B[bj], sum[bi][bj]);
                 }
             } 
         }
         
 
-        __syncthreads();
+        if(ph+1 < num_phase){
+            __syncthreads();
+            #pragma unroll
+            for (int b =0; b < BLOCK_COMPUTE; b++){
+                ds_A[tx][ty + b * TILE_WIDTH] = prefech_a[b];
+                ds_B[ty][tx + b * TILE_WIDTH] = prefech_b[b];
+            }
+            __syncthreads();
+        }
     }
     
-    for (int bi = 0; bi < BLOCK_COMPUTE;bi ++ ){
-        int r =  row + bi* TILE_WIDTH;
-        for (int bj = 0; bj < BLOCK_COMPUTE;bj ++ ){
-            int c = col + bj *TILE_WIDTH;
+    int base_row = blockIdx.y * TILE_WIDTH * BLOCK_COMPUTE + row_start;
+    int base_col = blockIdx.x * TILE_WIDTH * BLOCK_COMPUTE + col_start;
+
+    #pragma unroll
+    for (int bi = 0; bi < BLOCK_COMPUTE; bi++) {
+        int r = base_row + (bi < 4 ? bi : (bi - 4 + 64));
+        #pragma unroll
+        for (int bj = 0; bj < BLOCK_COMPUTE; bj++) {
+            int c = base_col + (bj < 4 ? bj : (bj - 4 + 64));
             if (r < N && c < N) {
                 C[r * N + c] = sum[bi][bj];
             }
         }
-    } 
+    }
 }
 
 
@@ -170,6 +219,7 @@ int main() {
     CUBLAS_CHECK(cublasCreate(&handle));
     const float alpha = 1.0f;
     const float beta = 0.0f;
+    CUBLAS_CHECK(cublasSetMathMode(handle, CUBLAS_DEFAULT_MATH));
 
     // Lưu ý quan trọng: C/C++ lưu ma trận theo hàng (Row-major), còn cuBLAS mặc định
     // đọc theo cột (Column-major). Theo tính chất đại số: (A * B)^T = B^T * A^T.
